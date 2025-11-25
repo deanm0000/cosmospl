@@ -19,7 +19,7 @@ from typing import (
     cast,
     overload,
 )
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote
 
 import httpx
 import orjson
@@ -795,7 +795,7 @@ class Cosmos:
             max_retries = self.max_retries
         headers = self._make_headers(partition_key=partition_key)
 
-        url = f"{self.base_url}/dbs/{self.db}/colls/{self.container}/docs/{quote_plus(id)}"
+        url = f"{self.base_url}/dbs/{self.db}/colls/{self.container}/docs/{quote(id)}"
         try:
             resp = await self.client.delete(url, headers=headers)
             resp.raise_for_status()
@@ -870,7 +870,7 @@ class Cosmos:
             resource_type=resource_type, partition_key=partition_key
         )
 
-        url = f"{self.base_url}/dbs/{self.db}/colls/{self.container}/docs/{quote_plus(id)}"
+        url = f"{self.base_url}/dbs/{self.db}/colls/{self.container}/docs/{quote(id)}"
         try:
             resp = await self.client.get(url, headers=headers)
             resp.raise_for_status()
