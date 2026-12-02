@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cosmospl"
-version="0.0.17"
+version="0.0.18"
 authors=[
     { name="Dean MacGregor", email="powertrading121@gmail.com"}
 ]
 description="An alternative Azure Cosmos library with orjson, polars, and fastapi in mind"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.11"
 dependencies=[
     "httpx[http2]",
     "orjson"
@@ -19,7 +19,13 @@ dependencies=[
 [project.optional-dependencies]
 polars=['polars']
 nest_asyncio=['nest_asyncio']
+test=['pytest', 'pytest-asyncio', 'polars', 'pyright']
 
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.setuptools.package-data]
+cosmospl = ["py.typed"]
 
 [tool.ruff]
 line-length = 88
@@ -37,7 +43,7 @@ select = [
   "D417", # Augment NumPy docstring convention: Missing argument descriptions
   "I", # isort
   "SIM", # flake8-simplify
-  "TCH", # flake8-type-checking
+  "TC", # flake8-type-checking
   "TID", # flake8-tidy-imports
   "UP", # pyupgrade
   "PT", # flake8-pytest-style

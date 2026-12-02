@@ -6,17 +6,19 @@ import contextlib
 import hashlib
 import hmac
 import logging
+import math
 import os
-import time
 import warnings
-from datetime import datetime, timezone
+from collections.abc import AsyncGenerator, Sequence  # noqa: TC003
+from datetime import UTC, datetime
 from typing import (
     TYPE_CHECKING,
     Any,
-    AsyncGenerator,
+    Generic,
     Literal,
+    Self,
     TypeAlias,
-    cast,
+    TypeVar,
     overload,
 )
 from urllib.parse import quote
@@ -32,6 +34,23 @@ from cosmospl.exceptions import (
     UnsupportedPartitionKey,
 )
 
+__all__ = [
+    "ALLOWED_RETURNS",
+    "RESOURCE_TYPES",
+    "CosAuth",
+    "Cosmos",
+    "CosmosLog",
+    "MustSpecifyPartitionKey",
+    "NoDocuments",
+    "PartitionKey",
+    "PartitionKeyValue",
+    "Resp401",
+    "RespFail",
+    "UnsupportedPartitionKey",
+    "cosmos_logger",
+    "get_inner_content",
+]
+
 # Import polars for type checking only
 if TYPE_CHECKING:
     import polars as plt
@@ -42,8 +61,9 @@ with contextlib.suppress(ModuleNotFoundError):
     import polars as pl
 
 ALLOWED_RETURNS: TypeAlias = Literal["dict", "pl", "raw", "pljson", "resp"]
-DOC_STR = 'Documents":['
-COUNT_STR = ',"_count"'
+ReturnFormat = TypeVar("ReturnFormat", bound=ALLOWED_RETURNS, covariant=True)
+PartitionKeyValue: TypeAlias = str | int | float | bool | None
+PartitionKey: TypeAlias = PartitionKeyValue | Sequence[PartitionKeyValue]
 RESOURCE_TYPES: TypeAlias = Literal[
     "dbs",
     "colls",
@@ -85,7 +105,7 @@ class CosAuth(httpx.Auth):  # noqa: D101
         resource_id_split = resource_id.split("/")
         if resource_id_split[-1] == "docs" or resource_id_split[-1] == "pkranges":
             resource_id = "/".join(resource_id_split[:-1])
-        working_dt = datetime.now(tz=timezone.utc)
+        working_dt = datetime.now(tz=UTC)
         # while True:
         x_date = working_dt.strftime("%a, %d %b %Y %H:%M:%S GMT").lower()
         auth = _gen_sig(verb, resource_type, resource_id, x_date, self.master_key)
@@ -119,7 +139,7 @@ class CosAuth(httpx.Auth):  # noqa: D101
         resource_id_split = resource_id.split("/")
         if resource_id_split[-1] == "docs" or resource_id_split[-1] == "pkranges":
             resource_id = "/".join(resource_id_split[:-1])
-        working_dt = datetime.now(tz=timezone.utc)
+        working_dt = datetime.now(tz=UTC)
         # while True:
         x_date = working_dt.strftime("%a, %d %b %Y %H:%M:%S GMT").lower()
         auth = _gen_sig(verb, resource_type, resource_id, x_date, self.master_key)
@@ -147,47 +167,68 @@ def get_inner_content(resp: bytes, check_docs=True, check_count=True) -> bytes:
     -------
     bytes: The Documents only response as a list
     """
-    if check_docs is True:
-        begin_range = 0
-        range_size = last_range_size = 50
-        while True:
-            try_find = (
-                resp[begin_range : begin_range + range_size]
-                .decode("utf8")
-                .find(DOC_STR)
-            )
-            if try_find != -1:
-                begin_char = try_find + len(DOC_STR) - 1 + begin_range
-                break
-            elif begin_range > 200:
-                msg = "can't find Documents"
+    if not check_docs or not check_count:
+        msg = "Extracting partial response chunks is not supported"
+        raise ValueError(msg)
+
+    depth = 0
+    index = 0
+    while index < len(resp):
+        byte = resp[index]
+        if byte == ord('"'):
+            start = index
+            index += 1
+            while index < len(resp):
+                if resp[index] == ord("\\"):
+                    index += 2
+                elif resp[index] == ord('"'):
+                    break
+                else:
+                    index += 1
+            if index >= len(resp):
+                msg = "Unterminated JSON string"
                 raise NoDocuments(msg)
-            elif range_size == last_range_size:
-                range_size += len(DOC_STR)
-            elif range_size > last_range_size:
-                begin_range += range_size
-                last_range_size = range_size
-    else:
-        begin_char = 0
-
-    if check_count is True:
-        begin_range = -50
-        # TODO: finish the backward checking similar to forward checking
-        end_range = last_end_range = -1  # noqa: F841
-        while True:
-            try_find = (
-                resp[begin_range:end_range][::-1].decode("utf8").find(COUNT_STR[::-1])
-            )
-            if try_find != -1:
-                end_char = -try_find - len(COUNT_STR) + end_range
-                break
-            else:
-                msg = "can't find ending counts"
-                raise ValueError(msg)
-    else:
-        end_char = None
-
-    return resp[begin_char:end_char]
+            if depth == 1 and orjson.loads(resp[start : index + 1]) == "Documents":
+                value = index + 1
+                while value < len(resp) and resp[value] in b" \t\r\n":
+                    value += 1
+                if value < len(resp) and resp[value] == ord(":"):
+                    value += 1
+                    while value < len(resp) and resp[value] in b" \t\r\n":
+                        value += 1
+                    if value >= len(resp) or resp[value] != ord("["):
+                        msg = "Documents is not an array"
+                        raise NoDocuments(msg)
+                    start = value
+                    arrays = 0
+                    in_string = False
+                    escaped = False
+                    for end in range(start, len(resp)):
+                        current = resp[end]
+                        if in_string:
+                            if escaped:
+                                escaped = False
+                            elif current == ord("\\"):
+                                escaped = True
+                            elif current == ord('"'):
+                                in_string = False
+                        elif current == ord('"'):
+                            in_string = True
+                        elif current == ord("["):
+                            arrays += 1
+                        elif current == ord("]"):
+                            arrays -= 1
+                            if arrays == 0:
+                                return resp[start : end + 1]
+                    msg = "Unterminated Documents array"
+                    raise NoDocuments(msg)
+        elif byte in (ord("{"), ord("[")):
+            depth += 1
+        elif byte in (ord("}"), ord("]")):
+            depth -= 1
+        index += 1
+    msg = "Cannot find Documents in response"
+    raise NoDocuments(msg)
 
 
 def _gen_sig(
@@ -220,68 +261,92 @@ def _gen_sig(
     return quote(secret, "-_.!~*'()")
 
 
-class Cosmos:
+class Cosmos(Generic[ReturnFormat]):
     """Class for interacting with Cosmos container."""
+
+    @overload
+    def __init__(
+        self: Cosmos[Literal["dict"]],
+        db: str,
+        container: str,
+        conn_str: str | None = ...,
+        default_partition_key: PartitionKey = ...,
+        global_client: str | None = ...,
+        max_retries: int = ...,
+        *,
+        return_as: Literal["dict"] = ...,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        db: str,
+        container: str,
+        conn_str: str | None = ...,
+        default_partition_key: PartitionKey = ...,
+        global_client: str | None = ...,
+        max_retries: int = ...,
+        *,
+        return_as: ReturnFormat,
+    ) -> None: ...
 
     def __init__(
         self,
         db: str,
         container: str,
         conn_str: str | None = None,
-        default_partition_key: str | None = None,
+        default_partition_key: PartitionKey = None,
         global_client: str | None = "__COSMOS",
         max_retries: int = 5,
+        *,
+        return_as: ALLOWED_RETURNS = "dict",
     ):
+        if return_as not in ("dict", "pl", "pljson", "raw", "resp"):
+            msg = f"Unsupported return_as: {return_as}"
+            raise ValueError(msg)
+        self._return_as: ALLOWED_RETURNS = return_as
         self.max_retries = max_retries
         if conn_str is None and "cosmos" in os.environ:
             conn_str = os.environ["cosmos"]  # noqa: SIM112
-        assert conn_str is not None
+        if conn_str is None:
+            msg = "A Cosmos connection string is required"
+            raise ValueError(msg)
         self.db = db
 
         self.container = container
         self.session = None
         self.partition_key = default_partition_key
 
-        account_dict = {
-            (y := x.split("=", maxsplit=1))[0]: y[1] for x in conn_str.split(";")
-        }
-        url = account_dict["AccountEndpoint"]
-        while url[-1] == "/":
-            url = url[0:-1]
-        self.base_url = url
-        if global_client is None:
-            self.client = httpx.AsyncClient(
-                auth=CosAuth(account_dict["AccountKey"]), http2=True
-            )
-        else:
-            if global_client not in globals():
-                globals()[global_client] = httpx.AsyncClient(
-                    auth=CosAuth(account_dict["AccountKey"]), http2=True
-                )
-            self.client = globals()[global_client]
-
-        meta = self._get_container_meta_sync()
-        assert meta is not None
-        assert isinstance(meta, dict)
-        self.meta = meta
-        if (
-            "partitionKey" in cast(dict, meta)
-            and "paths" in cast(dict, meta)["partitionKey"]
-            and len(cast(dict, meta)["partitionKey"]["paths"]) == 1
-        ):
-            part_name = cast(dict, meta)["partitionKey"]["paths"][0]
-            while part_name[0] == "/":
-                part_name = part_name[1:]
-            self.partition_key_name = part_name
-        else:
+        if global_client is not None:
             warnings.warn(
-                str(meta),
-                category=UnsupportedPartitionKey,
+                "global_client is deprecated; each Cosmos instance owns its client",
+                DeprecationWarning,
                 stacklevel=2,
             )
+        account_dict = dict(part.split("=", 1) for part in conn_str.split(";") if part)
+        url = account_dict["AccountEndpoint"].rstrip("/")
+        if not url:
+            msg = "The Cosmos account endpoint must not be empty"
+            raise ValueError(msg)
+        self.base_url = url
+        self.client = httpx.AsyncClient(
+            auth=CosAuth(account_dict["AccountKey"]), http2=True
+        )
+        self.meta: dict[str, Any] | None = None
+        self.partition_key_name: str | None = None
 
-    def set_default_partition_key(self, default_partition_key: str | None = None):
-        """Change default partition key to be used in queries."""
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        await self.aclose()
+
+    async def aclose(self):
+        """Close the HTTP client owned by this instance."""
+        await self.client.aclose()
+
+    def set_default_partition_key(self, default_partition_key: PartitionKey = None):
+        """Set the default partition key, or clear it with None."""
         self.partition_key = default_partition_key
 
     def _make_headers(
@@ -292,7 +357,7 @@ class Cosmos:
         resource_type: RESOURCE_TYPES = "docs",
         max_item: int | str | None = None,
         continuation: str | None = None,
-        partition_key: str | None = None,
+        partition_key: PartitionKey = None,
         pk_id: str | int | None = None,
     ):
         headers = {
@@ -305,10 +370,42 @@ class Cosmos:
             headers["x-ms-documentdb-partitionkeyrangeid"] = str(pk_id)
         if is_upsert is not None:
             headers["x-ms-documentdb-is-upsert"] = str(is_upsert).lower()
-        if partition_key is None:
+        if partition_key is None and resource_type == "docs":
             partition_key = self.partition_key
         if partition_key is not None:
-            headers["x-ms-documentdb-partitionkey"] = '["' + partition_key + '"]'
+            values = (
+                list(partition_key)
+                if isinstance(partition_key, Sequence)
+                and not isinstance(partition_key, str)
+                else [partition_key]
+            )
+            if not 1 <= len(values) <= 3:
+                msg = "A partition key must have between one and three components"
+                raise ValueError(msg)
+            for value in values:
+                if value is not None and not isinstance(
+                    value, str | int | float | bool
+                ):
+                    msg = "Partition key components must be strings, numbers, booleans, or null"
+                    raise TypeError(msg)
+                if isinstance(value, float) and not math.isfinite(value):
+                    msg = "Partition key numbers must be finite"
+                    raise ValueError(msg)
+            partition_header = orjson.dumps(values).decode("utf-8")
+            if not partition_header.isascii():
+                # HTTP headers must be ASCII; JSON uses UTF-16 escapes for non-ASCII.
+                parts = []
+                for char in partition_header:
+                    if char.isascii():
+                        parts.append(char)
+                    else:
+                        code_units = char.encode("utf-16-be").hex()
+                        parts.extend(
+                            f"\\u{code_units[i : i + 4]}"
+                            for i in range(0, len(code_units), 4)
+                        )
+                partition_header = "".join(parts)
+            headers["x-ms-documentdb-partitionkey"] = partition_header
         if is_query is not None:
             headers["x-ms-documentdb-isquery"] = str(is_query).lower()
             if is_query is True:
@@ -319,7 +416,7 @@ class Cosmos:
                     headers["x-ms-documentdb-query-enablecrosspartition"] = "false"
         if max_item is not None:
             headers["x-ms-max-item-count"] = str(max_item)
-        if self.session is not None:
+        if self.session is not None and resource_type == "docs":
             headers["x-ms-session-token"] = self.session
         if continuation is not None:
             headers["x-ms-continuation"] = continuation
@@ -328,36 +425,84 @@ class Cosmos:
 
     @overload
     async def query(
-        self,
+        self: Cosmos[Literal["dict"]],
         query: str,
         *,
-        params: list[dict[str, str]] | None = ...,
-        partition_key: str | None = ...,
+        params: list[dict[str, Any]] | None = ...,
+        partition_key: PartitionKey = ...,
         max_item: int | str | None = ...,
         max_retries: int | None = ...,
         pk_id: str | list[str] | None = ...,
-    ) -> list[dict[str, float | int | str | bool | None]]: ...
+    ) -> list[Any]: ...
+
+    @overload
+    async def query(
+        self: Cosmos[Literal["pl", "pljson"]],
+        query: str,
+        *,
+        params: list[dict[str, Any]] | None = ...,
+        partition_key: PartitionKey = ...,
+        max_item: int | str | None = ...,
+        max_retries: int | None = ...,
+        pk_id: str | list[str] | None = ...,
+    ) -> plt.DataFrame: ...
+
+    @overload
+    async def query(
+        self: Cosmos[Literal["raw"]],
+        query: str,
+        *,
+        params: list[dict[str, Any]] | None = ...,
+        partition_key: PartitionKey = ...,
+        max_item: int | str | None = ...,
+        max_retries: int | None = ...,
+        pk_id: str | list[str] | None = ...,
+    ) -> bytes | list[bytes]: ...
+
+    @overload
+    async def query(
+        self: Cosmos[Literal["resp"]],
+        query: str,
+        *,
+        params: list[dict[str, Any]] | None = ...,
+        partition_key: PartitionKey = ...,
+        max_item: int | str | None = ...,
+        max_retries: int | None = ...,
+        pk_id: str | list[str] | None = ...,
+    ) -> list[httpx.Response]: ...
+
+    @overload
+    async def query(
+        self: Cosmos[ALLOWED_RETURNS],
+        query: str,
+        *,
+        params: list[dict[str, Any]] | None = ...,
+        partition_key: PartitionKey = ...,
+        max_item: int | str | None = ...,
+        max_retries: int | None = ...,
+        pk_id: str | list[str] | None = ...,
+    ) -> list[Any] | bytes | plt.DataFrame: ...
 
     @overload
     async def query(
         self,
         query: str,
         *,
-        params: list[dict[str, str]] | None = ...,
-        partition_key: str | None = ...,
+        params: list[dict[str, Any]] | None = ...,
+        partition_key: PartitionKey = ...,
         max_item: int | str | None = ...,
         max_retries: int | None = ...,
         pk_id: str | list[str] | None = ...,
         return_as: Literal["dict"],
-    ) -> list[dict[str, float | int | str | bool | None]]: ...
+    ) -> list[Any]: ...
 
     @overload
     async def query(
         self,
         query: str,
         *,
-        params: list[dict[str, str]] | None = ...,
-        partition_key: str | None = ...,
+        params: list[dict[str, Any]] | None = ...,
+        partition_key: PartitionKey = ...,
         max_item: int | str | None = ...,
         max_retries: int | None = ...,
         pk_id: str | list[str] | None = ...,
@@ -369,8 +514,8 @@ class Cosmos:
         self,
         query: str,
         *,
-        params: list[dict[str, str]] | None = ...,
-        partition_key: str | None = ...,
+        params: list[dict[str, Any]] | None = ...,
+        partition_key: PartitionKey = ...,
         max_item: int | str | None = ...,
         max_retries: int | None = ...,
         pk_id: str | list[str] | None = ...,
@@ -382,21 +527,34 @@ class Cosmos:
         self,
         query: str,
         *,
-        params: list[dict[str, str]] | None = ...,
-        partition_key: str | None = ...,
+        params: list[dict[str, Any]] | None = ...,
+        partition_key: PartitionKey = ...,
         max_item: int | str | None = ...,
         max_retries: int | None = ...,
         pk_id: str | list[str] | None = ...,
         return_as: Literal["resp"],
-    ) -> httpx.Response | list[httpx.Response]: ...
+    ) -> list[httpx.Response]: ...
+
+    @overload
+    async def query(
+        self,
+        query: str,
+        *,
+        params: list[dict[str, Any]] | None = ...,
+        partition_key: PartitionKey = ...,
+        max_item: int | str | None = ...,
+        max_retries: int | None = ...,
+        pk_id: str | list[str] | None = ...,
+        return_as: ALLOWED_RETURNS,
+    ) -> list[Any] | bytes | plt.DataFrame: ...
 
     async def query(
         self,
         query: str,
         *,
-        params: list[dict[str, str]] | None = None,
-        partition_key: str | None = None,
-        return_as: ALLOWED_RETURNS = "dict",
+        params: list[dict[str, Any]] | None = None,
+        partition_key: PartitionKey = None,
+        return_as: ALLOWED_RETURNS | None = None,
         max_item: int | str | None = None,
         max_retries: int | None = None,
         pk_id: str | list[str] | None = None,
@@ -407,180 +565,130 @@ class Cosmos:
         Args:
             query (str): SQL query
             params (List[Dict[str, str]], optional): Params for query or None.
-            partition_key (str, optional): The partition key. If none then cross
-            partition is enabled.
-            return_as: The return type either dict, pl, raw, resp
+            partition_key: A full key, or None to use the default if set.
+            return_as: Overrides the client's default return format.
             max_item (int | str, optional): Max items per request.
-            max_retries: The max_retries for Auth
+            max_retries: Maximum number of retries for each request.
 
         Returns
         -------
             _type_: _description_
         """
+        if return_as is None:
+            return_as = self._return_as
         if return_as in ["pl", "pljson"] and pl is None:
             msg = f"can't use return_as={return_as} without polars installed"
             raise ValueError(msg)
         if max_retries is None:
             max_retries = self.max_retries
 
-        if pk_id is None:
-            pk_ids = [
-                cast(str, x["id"])
-                for x in (await self.get_pk_ranges())["PartitionKeyRanges"]
-            ]
-        elif not isinstance(pk_id, list):
-            pk_ids = [pk_id]
-        else:
-            pk_ids = pk_id
-        results = await asyncio.gather(
-            *[
-                self._query(
-                    query,
-                    params,
-                    partition_key,
-                    return_as,
-                    max_item,
-                    0,
-                    max_retries,
-                    pk_id_,
-                )
-                for pk_id_ in pk_ids
-            ]
+        if isinstance(pk_id, list):
+            if len(pk_id) != 1:
+                msg_0 = "Querying multiple physical ranges is not supported"
+                raise ValueError(msg_0)
+            pk_id = pk_id[0]
+        return await self._query(
+            query, params, partition_key, return_as, max_item, max_retries, pk_id
         )
-        if return_as == "dict":
-            new_results = []
-            for res in results:
-                assert isinstance(res, list)
-                new_results.extend(res)
-            return new_results
-        if return_as in ["pl", "pljson"]:
-            assert pl is not None
-            typed_results = [x for x in results if isinstance(x, pl.DataFrame)]
-            assert len(typed_results) == len(results)
-            return pl.concat(typed_results)
-        if return_as == "raw" or return_as == "resp":
-            flat_return = []
-            for res in results:
-                if isinstance(res, list):
-                    flat_return.extend(res)
-                else:
-                    flat_return.append(res)
-            if len(flat_return) == 1 and return_as == "raw":
-                return cast(bytes, flat_return[0])
-            elif return_as == "raw":
-                return cast(list[bytes], flat_return)
-            elif len(flat_return) == 1 and return_as == "resp":
-                return cast(httpx.Response, flat_return[0])
-            elif return_as == "resp":
-                return cast(list[httpx.Response], flat_return)
 
     async def _query(
         self,
         query: str,
-        params: list[dict[str, str]] | None = None,
-        partition_key: str | None = None,
+        params: list[dict[str, Any]] | None = None,
+        partition_key: PartitionKey = None,
         return_as: ALLOWED_RETURNS = "dict",
         max_item: int | str | None = None,
-        retries: int = 0,
         max_retries: int = 5,
         pk_id: str | int | None = None,
-        continuation: str | None = None,
-        prevReturn: list[httpx.Response] | None = None,
     ):
-        """
-        Private query meant for recursion with retries.
-
-        Args:
-            query (str): SQL query
-            params (List[Dict[str, str]], optional): Params for query or None.
-            partition_key (str, optional): The partition key. If none then cross
-            partition is enabled.
-            return_as (ALLOWED_RETURNS, optional): The return type either dict, pl, raw
-            max_item (int | str, optional): _description_. Defaults to None.
-
-        Returns
-        -------
-            _type_: _description_
-        """
-        if prevReturn is None:
-            prevReturn = []
-        params, body, headers, url = self._prep_query(
-            query, params, partition_key, max_item, pk_id, continuation
-        )
-        try:
-            resp = await self._get_resp(
-                url,
-                json=body,
-                headers=headers,
+        pages = [
+            resp
+            async for resp in self._query_pages(
+                query, params, partition_key, max_item, max_retries, pk_id
             )
-            resp.raise_for_status()
-            if "x-ms-session-token" in resp.headers:
-                self.session = resp.headers["x-ms-session-token"]
-        except Resp401:
-            raise
-        except Exception:
-            if retries < max_retries:
-                resp = await self._query(
-                    query,
-                    params,
-                    partition_key,
-                    return_as,
-                    max_item,
-                    retries + 1,
-                    max_retries,
-                    pk_id,
-                    continuation,
-                    prevReturn,
-                )
-                resp = cast(httpx.Response, resp)
-            else:
-                raise
-        prevReturn.append(resp)
-        if "x-ms-continuation" in resp.headers:
-            return await self._query(
-                query,
-                params,
-                partition_key,
-                return_as,
-                max_item,
-                retries + 1,
-                max_retries,
-                pk_id,
-                resp.headers.get("x-ms-continuation"),
-                prevReturn,
-            )
-
+        ]
         if return_as == "resp":
-            return cast(list[httpx.Response], prevReturn)
+            return pages
+        if return_as == "raw":
+            raw = [get_inner_content(resp.content) for resp in pages]
+            return raw[0] if len(raw) == 1 else raw
         if return_as == "dict":
-            finalReturn = []
-            for resp in prevReturn:
+            final_return = []
+            for resp in pages:
                 loaded = orjson.loads(resp.content)
-                assert isinstance(loaded, dict)
-                assert "Documents" in loaded
-                finalReturn.extend(loaded["Documents"])
-            return cast(list[dict[str, str | float | int | bool | None]], finalReturn)
+                final_return.extend(loaded["Documents"])
+            return final_return
         if return_as == "pljson" or return_as == "pl":
             assert pl is not None
-            finalReturn = []
-            for resp in prevReturn:
+            final_return = []
+            for resp in pages:
+                if not get_inner_content(resp.content)[1:-1].strip():
+                    continue
                 if return_as == "pljson":
-                    finalReturn.append(
+                    final_return.append(
                         pl.read_json(resp.content)
                         .select(pl.col("Documents").explode())
                         .unnest("Documents")
                     )
                 else:
-                    finalReturn.append(pl.read_json(get_inner_content(resp.content)))
-            return pl.concat(finalReturn)
+                    final_return.append(pl.read_json(get_inner_content(resp.content)))
+            return pl.concat(final_return) if final_return else pl.DataFrame()
+        msg = f"Unsupported return_as: {return_as}"
+        raise ValueError(msg)
 
-        return prevReturn
+    async def _query_pages(
+        self,
+        query: str,
+        params: list[dict[str, Any]] | None,
+        partition_key: PartitionKey,
+        max_item: int | str | None,
+        max_retries: int,
+        pk_id: str | int | None = None,
+    ) -> AsyncGenerator[httpx.Response, None]:
+        effective_key = self.partition_key if partition_key is None else partition_key
+        if effective_key is not None:
+            paths = await self._partition_paths()
+            values = (
+                effective_key
+                if isinstance(effective_key, Sequence)
+                and not isinstance(effective_key, str)
+                else [effective_key]
+            )
+            if not values:
+                msg = "A partition key must have at least one component"
+                raise ValueError(msg)
+            if len(values) < len(paths):
+                msg = (
+                    "Hierarchical partition-key prefixes are not supported; "
+                    "query without a partition key and filter in SQL instead"
+                )
+                raise NotImplementedError(msg)
+            if len(values) > len(paths):
+                msg = "Partition key has more components than the container"
+                raise ValueError(msg)
+        continuation = None
+        while True:
+            _, body, headers, url = self._prep_query(
+                query, params, partition_key, max_item, pk_id, continuation
+            )
+            resp = await self._request(
+                "POST",
+                url,
+                headers=headers,
+                json=body,
+                max_retries=max_retries,
+                retry_transport=True,
+            )
+            yield resp
+            continuation = resp.headers.get("x-ms-continuation")
+            if not continuation:
+                break
 
     def _prep_query(
         self,
         query: str,
-        params: list[dict[str, str]] | None = None,
-        partition_key: str | None = None,
+        params: list[dict[str, Any]] | None = None,
+        partition_key: PartitionKey = None,
         max_item: int | str | None = None,
         pk_id: int | str | None = None,
         continuation: str | None = None,
@@ -600,14 +708,14 @@ class Cosmos:
         if continuation is not None:
             headers["x-ms-continuation"] = continuation
 
-        url = self.base_url + f"//dbs/{self.db}/colls/{self.container}/docs"
+        url = self.base_url + f"/dbs/{self.db}/colls/{self.container}/docs"
         return (params, body, headers, url)
 
     async def query_stream(
         self,
         query: str,
-        params: list[dict[str, str]] | None = None,
-        partition_key: str | None = None,
+        params: list[dict[str, Any]] | None = None,
+        partition_key: PartitionKey = None,
         max_item: int | str | None = None,
     ) -> AsyncGenerator[bytes, None]:
         """
@@ -616,147 +724,161 @@ class Cosmos:
         Args:
             query (str): SQL query
             params (List[Dict[str, str]], optional): Params for query or None.
-            partition_key (str, optional): The partition key. If none then cross
-            partition is enabled.
-            return_as: The return type either dict, pl, raw, resp
+            partition_key: A full key, or None to use the default if set.
             max_item (int | str, optional): Max items per request.
-            max_retries: The max_retries for Auth
 
         Returns
         -------
             bytes: Generator response
         """
-        params, body, headers, url = self._prep_query(
-            query,
-            params,
-            partition_key,
-            max_item,
-        )
-        first_stream = True
-        while True:
-            first_chunk = True
-            prev_chunk = None
-            async with self.client.stream(
-                "POST", url, json=body, headers=headers
-            ) as resp:
-                if resp.status_code != 200:
-                    msg = f"Status code = {resp.status_code}"
-                    raise RespFail(msg)
-                if "x-ms-session-token" in resp.headers:
-                    self.session = resp.headers.get("x-ms-session-token")
-                if "x-ms-continuation" in resp.headers:
-                    headers = {
-                        **headers,
-                        "x-ms-continuation": resp.headers.get("x-ms-continuation"),
-                        "x-ms-session-token": resp.headers.get("x-ms-session-token"),
-                    }
-                    last_stream = False
-                else:
-                    last_stream = True
-                async for chunk in resp.aiter_bytes():
-                    if first_chunk is True and first_stream is True:
-                        prev_chunk = get_inner_content(chunk, first_chunk, False)
-                        first_chunk = False
-                    elif first_chunk is True and first_stream is False:
-                        prev_chunk = get_inner_content(chunk, first_chunk, False)[1:]
-                        first_chunk = False
-                    else:
-                        assert prev_chunk is not None
-                        yield prev_chunk
-                        await asyncio.sleep(0)
-                        prev_chunk = chunk
-                first_stream = False
-                assert prev_chunk is not None
-                if last_stream is True:
-                    yield get_inner_content(prev_chunk, False, True)
-                    await asyncio.sleep(0)
-                    break
-                else:
-                    yield get_inner_content(prev_chunk, False, True)[:-1] + b","
-                    await asyncio.sleep(0)
+        first_page = True
+        emitted_items = False
+        async for resp in self._query_pages(
+            query, params, partition_key, max_item, self.max_retries
+        ):
+            content = get_inner_content(resp.content)[1:-1].strip()
+            if first_page:
+                yield b"["
+                first_page = False
+            if content:
+                if emitted_items:
+                    yield b","
+                yield content
+                emitted_items = True
+        yield b"]"
 
-    async def _get_resp(self, url, *, json, headers):
-        resp = await self.client.post(url, json=json, headers=headers)
-        if resp.status_code == 401:
-            msg = resp.text
-            raise Resp401(msg)
-        elif resp.status_code != 200:
-            msg = resp.text
-            raise RespFail(msg)
-        assert isinstance(resp, httpx.Response)
-        return resp
-
-    async def _get_stream(self, url, *, json, headers, continued=0):
-        async with self.client.stream("POST", url, json=json, headers=headers) as resp:
-            if "x-ms-session-token" in resp.headers:
-                self.session = resp.headers.get("x-ms-session-token")
-            if "x-ms-continuation" in resp.headers:
-                new_headers = {
-                    **headers,
-                    "x-ms-continuation": resp.headers.get("x-ms-continuation"),
-                    "x-ms-session-token": resp.headers.get("x-ms-session-token"),
-                }
-                next_page = asyncio.create_task(
-                    self._get_stream(
-                        url, json=json, headers=new_headers, continued=continued + 1
-                    )
-                )
-            else:
-                next_page = None
-            if "x-ms-session-token" in resp.headers:
-                self.session = resp.headers["x-ms-session-token"]
-            resp_bytes = []
-            async for chunk in resp.aiter_bytes():
-                resp_bytes.append(chunk)
-            if resp.status_code == 401:
-                msg = b"".join(resp_bytes).decode("utf8")
-                raise Resp401(msg)
-            elif resp.status_code != 200:
-                msg = f"got {resp.status_code}\n" + b"".join(resp_bytes).decode("utf8")
-                raise RespFail(msg)
-            if next_page is not None:
-                next_page = await next_page
-                resp_bytes.append(next_page)
-            return b"".join(resp_bytes)
-
-    async def _create_or_upsert(
-        self, record, is_upsert=False, retries=0, max_retries=None
-    ):
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: Any = None,
+        max_retries: int | None = None,
+        retry_transport: bool = False,
+        allow_not_found: bool = False,
+    ) -> httpx.Response:
         if max_retries is None:
             max_retries = self.max_retries
-        url = self.base_url + f"//dbs/{self.db}/colls/{self.container}/docs"
-        if self.partition_key_name in record:
-            partition_key = record[self.partition_key_name]
-        elif self.partition_key is not None:
-            partition_key = self.partition_key
-        else:
-            raise MustSpecifyPartitionKey
-        headers = self._make_headers(
-            resource_type="docs", is_upsert=is_upsert, partition_key=partition_key
-        )
-        try:
-            resp = await self.client.post(url, json=record, headers=headers)
-            resp.raise_for_status()
-            if "x-ms-session-token" in resp.headers:
-                self.session = resp.headers["x-ms-session-token"]
-
-        except Resp401:
-            raise
-        except Exception:
-            if retries < max_retries:
-                return await self._create_or_upsert(
-                    record, is_upsert, retries + 1, max_retries
+        if max_retries < 0:
+            msg = "max_retries must be non-negative"
+            raise ValueError(msg)
+        for attempt in range(max_retries + 1):
+            try:
+                resp = await self.client.request(
+                    method, url, headers=headers, json=json
                 )
-            else:
-                raise
-        return resp
+            except httpx.TransportError:
+                if not retry_transport or attempt == max_retries:
+                    raise
+                await asyncio.sleep(min(2**attempt, 30))
+                continue
+            if resp.status_code == 401:
+                raise Resp401(resp.text)
+            if (
+                resp.status_code == 404
+                and allow_not_found
+                and resp.headers.get("x-ms-substatus", "0") == "0"
+            ):
+                return resp
+            retryable = resp.status_code == 429 or (
+                retry_transport and resp.status_code in (408, 500, 502, 503, 504)
+            )
+            if retryable and attempt < max_retries:
+                retry_after = resp.headers.get("x-ms-retry-after-ms")
+                delay = (
+                    float(retry_after) / 1000 if retry_after else min(2**attempt, 30)
+                )
+                await asyncio.sleep(delay)
+                continue
+            resp.raise_for_status()
+            if (
+                headers.get("resource_type") == "docs"
+                and "x-ms-session-token" in resp.headers
+            ):
+                self.session = resp.headers["x-ms-session-token"]
+            return resp
+        msg = "Request retry loop ended unexpectedly"
+        raise RuntimeError(msg)
 
-    async def create(self, record: dict | list):
+    async def _partition_paths(self) -> list[str]:
+        if self.meta is None:
+            self.meta = await self.get_container_meta(return_as="dict")
+        definition = self.meta.get("partitionKey", {})
+        paths = definition.get("paths", [])
+        if (
+            not isinstance(paths, list)
+            or not 1 <= len(paths) <= 3
+            or any(
+                not isinstance(path, str)
+                or not path.startswith("/")
+                or any(not part for part in path.split("/")[1:])
+                for path in paths
+            )
+        ):
+            msg = "Unsupported container partition key paths"
+            raise ValueError(msg)
+        if len(paths) > 1 and definition.get("kind") != "MultiHash":
+            msg = "Multiple partition key paths require MultiHash"
+            raise ValueError(msg)
+        if len(paths) == 1 and paths[0].count("/") == 1:
+            self.partition_key_name = paths[0][1:]
+        return paths
+
+    async def _ensure_full_partition_key(self, partition_key: PartitionKey) -> None:
+        paths = await self._partition_paths()
+        effective_key = self.partition_key if partition_key is None else partition_key
+        if effective_key is None:
+            raise MustSpecifyPartitionKey
+        values = (
+            effective_key
+            if isinstance(effective_key, Sequence)
+            and not isinstance(effective_key, str)
+            else [effective_key]
+        )
+        if len(values) != len(paths):
+            msg = "Point operations require the full partition key"
+            raise ValueError(msg)
+
+    async def _create_or_upsert(self, record, is_upsert=False, max_retries=None):
+        if not isinstance(record, dict):
+            msg = "A document must be a dictionary"
+            raise TypeError(msg)
+        paths = await self._partition_paths()
+        url = self.base_url + f"/dbs/{self.db}/colls/{self.container}/docs"
+        partition_values = []
+        for path in paths:
+            value: Any = record
+            for name in path.split("/")[1:]:
+                if not isinstance(value, dict) or name not in value:
+                    if self.partition_key is None:
+                        raise MustSpecifyPartitionKey(path)
+                    await self._ensure_full_partition_key(self.partition_key)
+                    partition_values = (
+                        list(self.partition_key)
+                        if isinstance(self.partition_key, Sequence)
+                        and not isinstance(self.partition_key, str)
+                        else [self.partition_key]
+                    )
+                    break
+                value = value[name]
+            else:
+                partition_values.append(value)
+                continue
+            break
+        headers = self._make_headers(
+            resource_type="docs", is_upsert=is_upsert, partition_key=partition_values
+        )
+        return await self._request(
+            "POST", url, headers=headers, json=record, max_retries=max_retries
+        )
+
+    async def create(self, record: dict):
         """
         Creates a record in the cosmos container.
 
         Args:
-            record dict | list: The record to add
+            record dict: The record to add
 
         Returns
         -------
@@ -764,7 +886,7 @@ class Cosmos:
         """
         return await self._create_or_upsert(record, is_upsert=False)
 
-    async def upsert(self, record: dict | list):
+    async def upsert(self, record: dict):
         """
         Upserts a record in the cosmos container.
 
@@ -780,7 +902,7 @@ class Cosmos:
     async def delete(
         self,
         id: str,
-        partition_key: str | None = None,
+        partition_key: PartitionKey = None,
         retries: int = 0,
         max_retries: int | None = None,
     ):
@@ -789,25 +911,27 @@ class Cosmos:
 
         Args:
             id (str): The id to be deleted
-            partition_key (str): The partition from which the id comes
+            partition_key: The full partition key of the item.
         """
-        if max_retries is None:
-            max_retries = self.max_retries
+        await self._ensure_full_partition_key(partition_key)
         headers = self._make_headers(partition_key=partition_key)
 
-        url = f"{self.base_url}/dbs/{self.db}/colls/{self.container}/docs/{quote(id)}"
-        try:
-            resp = await self.client.delete(url, headers=headers)
-            resp.raise_for_status()
-            if "x-ms-session-token" in resp.headers:
-                self.session = resp.headers["x-ms-session-token"]
-
-        except Resp401:
-            raise
-        except Exception:
-            if retries < max_retries - 1:
-                return await self.delete(id, partition_key, retries + 1, max_retries)
-            raise
+        url = (
+            f"{self.base_url}/dbs/{self.db}/colls/{self.container}"
+            f"/docs/{quote(id, safe='')}"
+        )
+        if retries < 0:
+            msg = "retries must be non-negative"
+            raise ValueError(msg)
+        if max_retries is None:
+            max_retries = self.max_retries
+        if max_retries < 0:
+            msg = "max_retries must be non-negative"
+            raise ValueError(msg)
+        remaining_retries = max(0, max_retries - retries)
+        resp = await self._request(
+            "DELETE", url, headers=headers, max_retries=remaining_retries
+        )
         return resp.content
 
     @overload
@@ -815,103 +939,200 @@ class Cosmos:
         self,
         id: str,
         *,
-        partition_key: str,
+        partition_key: PartitionKey,
         return_as: Literal["dict"],
-    ) -> dict[str, Any]: ...
+        max_retries: int | None = ...,
+    ) -> dict[str, Any] | None: ...
     @overload
-    async def read(self, id: str, *, partition_key: str) -> dict[str, Any]: ...
+    async def read(
+        self: Cosmos[Literal["dict"]],
+        id: str,
+        *,
+        partition_key: PartitionKey,
+        max_retries: int | None = ...,
+    ) -> dict[str, Any] | None: ...
+
+    @overload
+    async def read(
+        self: Cosmos[Literal["pl", "pljson"]],
+        id: str,
+        *,
+        partition_key: PartitionKey,
+        max_retries: int | None = ...,
+    ) -> plt.DataFrame | None: ...
+
+    @overload
+    async def read(
+        self: Cosmos[Literal["raw"]],
+        id: str,
+        *,
+        partition_key: PartitionKey,
+        max_retries: int | None = ...,
+    ) -> bytes | None: ...
+
+    @overload
+    async def read(
+        self: Cosmos[Literal["resp"]],
+        id: str,
+        *,
+        partition_key: PartitionKey,
+        max_retries: int | None = ...,
+    ) -> httpx.Response | None: ...
+
+    @overload
+    async def read(
+        self: Cosmos[ALLOWED_RETURNS],
+        id: str,
+        *,
+        partition_key: PartitionKey,
+        max_retries: int | None = ...,
+    ) -> dict[str, Any] | plt.DataFrame | bytes | httpx.Response | None: ...
 
     @overload
     async def read(
         self,
         id: str,
         *,
-        partition_key: str,
+        partition_key: PartitionKey,
         return_as: Literal["pl", "pljson"],
-    ) -> plt.DataFrame: ...
+        max_retries: int | None = ...,
+    ) -> plt.DataFrame | None: ...
 
     @overload
     async def read(
         self,
         id: str,
         *,
-        partition_key: str,
+        partition_key: PartitionKey,
         return_as: Literal["raw"],
-    ) -> str: ...
+        max_retries: int | None = ...,
+    ) -> bytes | None: ...
+
+    @overload
+    async def read(
+        self,
+        id: str,
+        *,
+        partition_key: PartitionKey,
+        return_as: Literal["resp"],
+        max_retries: int | None = ...,
+    ) -> httpx.Response | None: ...
+
+    @overload
+    async def read(
+        self,
+        id: str,
+        *,
+        partition_key: PartitionKey,
+        return_as: ALLOWED_RETURNS,
+        max_retries: int | None = ...,
+    ) -> dict[str, Any] | plt.DataFrame | bytes | httpx.Response | None: ...
 
     async def read(
         self,
         id: str,
         *,
-        partition_key: str,
-        return_as: ALLOWED_RETURNS = "dict",
-        max_retries: int = 5,
+        partition_key: PartitionKey,
+        return_as: ALLOWED_RETURNS | None = None,
+        max_retries: int | None = None,
     ):
         """
         Read a record in the cosmos container.
 
         Args:
             id (str): The id to be read
-            partition_key (str): The partition from which the id comes
-            return_as: The return type either dict, pl, raw, resp
+            partition_key: The full partition key of the item.
+            return_as: Overrides the client's default return format.
         """
-        resp = await self._read(id, partition_key, retries=0, max_retries=max_retries)
-        return self._apply_return_as(resp, return_as)
+        await self._ensure_full_partition_key(partition_key)
+        resp = await self._read(id, partition_key, max_retries=max_retries)
+        if resp.status_code == 404:
+            await self.get_container_meta(return_as="dict")
+            return None
+        return self._apply_return_as(
+            resp, self._return_as if return_as is None else return_as
+        )
 
     async def _read(
         self,
         id: str,
-        partition_key: str | None = None,
-        retries: int = 0,
-        max_retries: int = 5,
+        partition_key: PartitionKey = None,
+        max_retries: int | None = None,
     ):
         resource_type = "docs"
         headers = self._make_headers(
             resource_type=resource_type, partition_key=partition_key
         )
 
-        url = f"{self.base_url}/dbs/{self.db}/colls/{self.container}/docs/{quote(id)}"
-        try:
-            resp = await self.client.get(url, headers=headers)
-            resp.raise_for_status()
-        except Resp401:
-            raise
-        except Exception:
-            if retries < max_retries - 1:
-                return await self._read(
-                    id, partition_key, retries=retries + 1, max_retries=max_retries
-                )
-            raise
-        return resp
+        url = (
+            f"{self.base_url}/dbs/{self.db}/colls/{self.container}"
+            f"/docs/{quote(id, safe='')}"
+        )
+        return await self._request(
+            "GET",
+            url,
+            headers=headers,
+            max_retries=max_retries,
+            retry_transport=True,
+            allow_not_found=True,
+        )
 
     def _apply_return_as(self, resp: httpx.Response, return_as: ALLOWED_RETURNS):
         if return_as == "resp":
             return resp
+        elif return_as == "raw":
+            return resp.content
         elif return_as == "dict":
             return orjson.loads(resp.content)
         elif return_as in ["pljson", "pl"]:
-            assert pl is not None
+            if pl is None:
+                msg = f"can't use return_as={return_as} without polars installed"
+                raise ValueError(msg)
             return pl.read_json(resp.content)
+        msg = f"Unsupported return_as: {return_as}"
+        raise ValueError(msg)
 
     @overload
     async def get_container_meta(
         self, return_as: Literal["dict"]
     ) -> dict[str, Any]: ...
     @overload
-    async def get_container_meta(self) -> dict[str, Any]: ...
+    async def get_container_meta(
+        self: Cosmos[Literal["dict"]],
+    ) -> dict[str, Any]: ...
+    @overload
+    async def get_container_meta(
+        self: Cosmos[Literal["pl", "pljson"]],
+    ) -> plt.DataFrame: ...
+    @overload
+    async def get_container_meta(self: Cosmos[Literal["raw"]]) -> bytes: ...
+    @overload
+    async def get_container_meta(self: Cosmos[Literal["resp"]]) -> httpx.Response: ...
+    @overload
+    async def get_container_meta(
+        self: Cosmos[ALLOWED_RETURNS],
+    ) -> dict[str, Any] | plt.DataFrame | bytes | httpx.Response: ...
     @overload
     async def get_container_meta(
         self, return_as: Literal["pl", "pljson"]
     ) -> plt.DataFrame: ...
     @overload
-    async def get_container_meta(self, return_as: Literal["raw"]) -> str: ...
+    async def get_container_meta(self, return_as: Literal["raw"]) -> bytes: ...
+    @overload
+    async def get_container_meta(
+        self, return_as: Literal["resp"]
+    ) -> httpx.Response: ...
+    @overload
+    async def get_container_meta(
+        self, return_as: ALLOWED_RETURNS
+    ) -> dict[str, Any] | plt.DataFrame | bytes | httpx.Response: ...
 
-    async def get_container_meta(self, return_as: ALLOWED_RETURNS = "dict"):
+    async def get_container_meta(self, return_as: ALLOWED_RETURNS | None = None):
         """
         Get Container meta data.
 
         Args:
-            return_as (str, optional): _description_.
+            return_as: Overrides the client's default return format.
 
         Returns
         -------
@@ -919,39 +1140,41 @@ class Cosmos:
         """
         url = f"{self.base_url}/dbs/{self.db}/colls/{self.container}"
         headers = self._make_headers(resource_type="colls")
-        resp = await self.client.get(url, headers=headers)
-        return self._apply_return_as(resp, return_as)
-
-    def _get_container_meta_sync(self, return_as: ALLOWED_RETURNS = "dict", retries=0):
-        assert self.client.auth is not None
-        assert hasattr(self.client.auth, "master_key")
-
-        master_key: str = self.client.auth.master_key  # type: ignore
-        try:
-            sync_client = httpx.Client(auth=CosAuth(master_key))
-            url = f"{self.base_url}/dbs/{self.db}/colls/{self.container}"
-            headers = self._make_headers(resource_type="colls")
-            resp = sync_client.get(url, headers=headers)
-            return self._apply_return_as(resp, return_as)
-        except Exception:
-            time.sleep(1)
-            if retries < 5:
-                return self._get_container_meta_sync(
-                    return_as=return_as, retries=retries + 1
-                )
+        resp = await self._request("GET", url, headers=headers, retry_transport=True)
+        return self._apply_return_as(
+            resp, self._return_as if return_as is None else return_as
+        )
 
     @overload
     async def get_pk_ranges(self, return_as: Literal["dict"]) -> dict[str, Any]: ...
     @overload
-    async def get_pk_ranges(self) -> dict[str, Any]: ...
+    async def get_pk_ranges(self: Cosmos[Literal["dict"]]) -> dict[str, Any]: ...
+    @overload
+    async def get_pk_ranges(
+        self: Cosmos[Literal["pl", "pljson"]],
+    ) -> plt.DataFrame: ...
+    @overload
+    async def get_pk_ranges(self: Cosmos[Literal["raw"]]) -> bytes: ...
+    @overload
+    async def get_pk_ranges(self: Cosmos[Literal["resp"]]) -> httpx.Response: ...
+    @overload
+    async def get_pk_ranges(
+        self: Cosmos[ALLOWED_RETURNS],
+    ) -> dict[str, Any] | plt.DataFrame | bytes | httpx.Response: ...
     @overload
     async def get_pk_ranges(
         self, return_as: Literal["pl", "pljson"]
     ) -> plt.DataFrame: ...
     @overload
-    async def get_pk_ranges(self, return_as: Literal["raw"]) -> str: ...
+    async def get_pk_ranges(self, return_as: Literal["raw"]) -> bytes: ...
+    @overload
+    async def get_pk_ranges(self, return_as: Literal["resp"]) -> httpx.Response: ...
+    @overload
+    async def get_pk_ranges(
+        self, return_as: ALLOWED_RETURNS
+    ) -> dict[str, Any] | plt.DataFrame | bytes | httpx.Response: ...
 
-    async def get_pk_ranges(self, return_as: ALLOWED_RETURNS = "dict"):
+    async def get_pk_ranges(self, return_as: ALLOWED_RETURNS | None = None):
         """
         Get Container pk ranges.
 
@@ -961,8 +1184,10 @@ class Cosmos:
         """
         url = f"{self.base_url}/dbs/{self.db}/colls/{self.container}/pkranges"
         headers = self._make_headers(resource_type="pkranges")
-        resp = await self.client.get(url, headers=headers)
-        return self._apply_return_as(resp, cast(ALLOWED_RETURNS, return_as))
+        resp = await self._request("GET", url, headers=headers, retry_transport=True)
+        return self._apply_return_as(
+            resp, self._return_as if return_as is None else return_as
+        )
 
 
 class CosmosLog(logging.Handler):
@@ -973,7 +1198,7 @@ class CosmosLog(logging.Handler):
         db: str,
         container: str,
         conn_str: str | None = None,
-        default_partition_key: str | None = None,
+        default_partition_key: PartitionKey = None,
         global_client: str | None = None,
         max_retries: int = 5,
     ):
@@ -989,7 +1214,7 @@ class CosmosLog(logging.Handler):
     async def async_emit(self, record):  # noqa: D102
         await self.cosdb.create(
             {
-                "id": datetime.now(tz=timezone.utc).isoformat(),
+                "id": datetime.now(tz=UTC).isoformat(),
                 "msg": self.format(record),
                 "type": "test",
             }
@@ -1008,7 +1233,7 @@ def cosmos_logger(
     db: str,
     container: str,
     conn_str: str | None = None,
-    default_partition_key: str | None = None,
+    default_partition_key: PartitionKey = None,
     global_client: str | None = None,
     max_retries: int = 5,
     logger_level: int | None = None,
@@ -1021,7 +1246,7 @@ def cosmos_logger(
         db (str): _description_
         container (str): _description_
         conn_str (str | None, optional): _description_. Defaults to None.
-        default_partition_key (str | None, optional): _description_. Defaults to None.
+        default_partition_key: Default partition key, if configured.
         global_client (str | None, optional): _description_. Defaults to None.
         max_retries (int, optional): _description_. Defaults to 5.
         logger_level (int | None, optional): _description_. Defaults to None.
